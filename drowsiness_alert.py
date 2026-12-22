@@ -1,20 +1,19 @@
 """
-Employee Drowsiness Detector (Improved)
----------------------------------------
-Watches a webcam feed. If the employee's smoothed Eye Aspect Ratio (EAR)
-stays below EAR_THRESHOLD for longer than EYES_CLOSED_SECONDS, the app
-marks them as sleeping and sends an email alert in a background thread.
+Employee Drowsiness Detector
+----------------------------
+Watches a webcam feed. If the smoothed Eye Aspect Ratio (EAR) stays below a
+threshold for longer than EYES_CLOSED_SECONDS, the person is marked as asleep
+and an email alert is sent from a background thread.
 
-Run:
-    python drowsiness_alert.py
-
-Press 'q' to quit the video window.
+Run:  python drowsiness_alert.py      (press 'q' to quit)
 """
 
 from collections import deque
-from email.mime.text import MIMEText
+from email.message import EmailMessage
+import logging
 import os
 import smtplib
+import ssl
 import threading
 import time
 
@@ -28,247 +27,200 @@ try:
 except ImportError:
     pass
 
+logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
+log = logging.getLogger("drowsiness")
 
 # ======================= CONFIG =======================
 EMPLOYEE_NAME = os.environ.get("EMPLOYEE_NAME", "Employee")
 CAMERA_INDEX = int(os.environ.get("CAMERA_INDEX", "0"))
 
-# How long (seconds) eyes must stay closed before triggering an alert
 EYES_CLOSED_SECONDS = float(os.environ.get("EYES_CLOSED_SECONDS", "3.0"))
-
-# EAR below this value = eyes considered closed (typical range: 0.18 - 0.25)
 EAR_THRESHOLD = float(os.environ.get("EAR_THRESHOLD", "0.21"))
-
-# Rolling frames to smooth EAR spikes/blinks
 EAR_SMOOTHING_WINDOW = int(os.environ.get("EAR_SMOOTHING_WINDOW", "5"))
-
-# Brief tolerance (seconds) if face tracking flickers for a split second
 MAX_MISSING_FACE_SECONDS = float(os.environ.get("MAX_MISSING_FACE_SECONDS", "0.35"))
 
-# Minimum seconds between consecutive alert emails
 ALERT_COOLDOWN_SECONDS = int(os.environ.get("ALERT_COOLDOWN_SECONDS", "300"))
+ALERT_RETRY_SECONDS = int(os.environ.get("ALERT_RETRY_SECONDS", "30"))
 
-# --- Email settings (set via environment variables or .env) ---
+# Per-person calibration: measure open-eye EAR at startup and derive the threshold
+CALIBRATE = os.environ.get("CALIBRATE", "1") == "1"
+CALIBRATION_SECONDS = float(os.environ.get("CALIBRATION_SECONDS", "5"))
+CALIBRATION_RATIO = 0.75           # threshold = 75% of normal open-eye EAR
+THRESHOLD_MIN, THRESHOLD_MAX = 0.14, 0.26
+
 SMTP_SERVER = os.environ.get("SMTP_SERVER", "smtp.gmail.com")
 SMTP_PORT = int(os.environ.get("SMTP_PORT", "587"))
 SENDER_EMAIL = os.environ.get("SENDER_EMAIL", "")
-SENDER_PASSWORD = os.environ.get("SENDER_PASSWORD", "")
+SENDER_PASSWORD = os.environ.get("SENDER_PASSWORD", "")   # Gmail needs an app password
 BOSS_EMAIL = os.environ.get("BOSS_EMAIL", "")
 # ========================================================
 
-# MediaPipe Face Mesh eye landmark indices (6 points per eye)
+# MediaPipe Face Mesh eye landmarks (6 points per eye)
 LEFT_EYE = [362, 385, 387, 263, 373, 380]
 RIGHT_EYE = [33, 160, 158, 133, 153, 144]
 
+GREEN, ORANGE, RED, GREY = (0, 255, 0), (0, 165, 255), (0, 0, 255), (128, 128, 128)
 
-def eye_aspect_ratio(landmarks, eye_indices, image_w, image_h):
-    """Compute Eye Aspect Ratio (EAR) from 6 facial landmarks."""
-    pts = np.array(
-        [(landmarks[idx].x * image_w, landmarks[idx].y * image_h) for idx in eye_indices],
-        dtype=np.float64,
-    )
+
+def eye_points(landmarks, indices, w, h):
+    return np.array([(landmarks[i].x * w, landmarks[i].y * h) for i in indices],
+                    dtype=np.float64)
+
+
+def eye_aspect_ratio(pts):
     v1 = np.linalg.norm(pts[1] - pts[5])
     v2 = np.linalg.norm(pts[2] - pts[4])
-    h = np.linalg.norm(pts[0] - pts[3])
-    if h <= 1e-6:
-        return 0.0
-    return float((v1 + v2) / (2.0 * h))
+    horiz = np.linalg.norm(pts[0] - pts[3])
+    return 0.0 if horiz <= 1e-6 else float((v1 + v2) / (2.0 * horiz))
 
 
-def draw_eye_contour(frame, landmarks, eye_indices, image_w, image_h, color):
-    """Draw a closed polygon around detected eye landmarks."""
-    poly = np.array(
-        [
-            (int(landmarks[idx].x * image_w), int(landmarks[idx].y * image_h))
-            for idx in eye_indices
-        ],
-        dtype=np.int32,
-    )
-    cv2.polylines(frame, [poly], isClosed=True, color=color, thickness=2)
+def draw_eye(frame, pts, color):
+    cv2.polylines(frame, [pts.astype(np.int32)], isClosed=True, color=color, thickness=2)
 
 
-def _send_email_worker(employee_name, closed_seconds, timestamp_str):
-    subject = f"Alert: {employee_name} appears to be asleep"
-    body = (
-        f"{employee_name} has had their eyes closed for {closed_seconds:.1f} seconds "
-        f"and may be asleep at their desk.\n\n"
-        f"Time: {timestamp_str}\n"
-        f"(Automated message from the drowsiness monitor.)"
-    )
+class AlertSender:
+    """Sends alert emails in the background with a cooldown and retry on failure."""
 
-    msg = MIMEText(body)
-    msg["Subject"] = subject
-    msg["From"] = SENDER_EMAIL
-    msg["To"] = BOSS_EMAIL
+    def __init__(self, cooldown, retry):
+        self._cooldown, self._retry = cooldown, retry
+        self._next_allowed = 0.0          # monotonic time
+        self._lock = threading.Lock()
 
-    try:
-        with smtplib.SMTP(SMTP_SERVER, SMTP_PORT, timeout=15) as server:
-            server.starttls()
-            server.login(SENDER_EMAIL, SENDER_PASSWORD)
-            server.sendmail(SENDER_EMAIL, [BOSS_EMAIL], msg.as_string())
-        print(f"[ALERT SENT] Boss notified about {employee_name} at {timestamp_str}.")
-    except Exception as exc:
-        print(f"[ERROR] Could not send email: {exc}")
+    def cooldown_remaining(self):
+        return max(0, int(self._next_allowed - time.monotonic()))
 
+    def maybe_send(self, name, closed_seconds):
+        with self._lock:
+            now = time.monotonic()
+            if now < self._next_allowed:
+                return
+            self._next_allowed = now + self._cooldown   # also blocks duplicate sends
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+        threading.Thread(target=self._worker, args=(name, closed_seconds, stamp),
+                         daemon=True).start()
 
-def send_alert_email_async(employee_name, closed_seconds):
-    """Dispatch email sending in a daemon thread so video capture stays smooth."""
-    timestamp_str = time.strftime("%Y-%m-%d %H:%M:%S")
-    threading.Thread(
-        target=_send_email_worker,
-        args=(employee_name, closed_seconds, timestamp_str),
-        daemon=True,
-    ).start()
+    def _worker(self, name, closed_seconds, stamp):
+        msg = EmailMessage()
+        msg["Subject"] = f"Alert: {name} appears to be asleep"
+        msg["From"], msg["To"] = SENDER_EMAIL, BOSS_EMAIL
+        msg.set_content(
+            f"{name} has had their eyes closed for {closed_seconds:.1f} seconds "
+            f"and may be asleep at their desk.\n\nTime: {stamp}\n"
+            "(Automated message from the drowsiness monitor.)"
+        )
+        try:
+            with smtplib.SMTP(SMTP_SERVER, SMTP_PORT, timeout=15) as server:
+                server.starttls(context=ssl.create_default_context())
+                server.login(SENDER_EMAIL, SENDER_PASSWORD)
+                server.send_message(msg)
+            log.info("Alert sent about %s at %s", name, stamp)
+        except Exception as exc:
+            log.error("Could not send email (retrying in %ss): %s", self._retry, exc)
+            with self._lock:
+                self._next_allowed = time.monotonic() + self._retry
 
 
 def check_config():
-    missing = [
-        name
-        for name, val in [
-            ("SENDER_EMAIL", SENDER_EMAIL),
-            ("SENDER_PASSWORD", SENDER_PASSWORD),
-            ("BOSS_EMAIL", BOSS_EMAIL),
-        ]
-        if not val
-    ]
+    missing = [n for n, v in [("SENDER_EMAIL", SENDER_EMAIL),
+                              ("SENDER_PASSWORD", SENDER_PASSWORD),
+                              ("BOSS_EMAIL", BOSS_EMAIL)] if not v]
     if missing:
-        print(
-            "[ERROR] Missing required environment variable(s): "
-            + ", ".join(missing)
-            + "\nSet them before running:\n"
-            '  export SENDER_EMAIL="you@gmail.com"\n'
-            '  export SENDER_PASSWORD="your-app-password"\n'
-            '  export BOSS_EMAIL="boss@example.com"'
+        raise SystemExit(
+            "Missing environment variable(s): " + ", ".join(missing) + "\n"
+            'Example: export SENDER_EMAIL="you@gmail.com"'
         )
-        raise SystemExit(1)
+
+
+def put_text(frame, text, y, color, scale=0.65):
+    cv2.putText(frame, text, (10, y), cv2.FONT_HERSHEY_SIMPLEX, scale, color, 2)
 
 
 def main():
     check_config()
 
-    # Note: mp.solutions.face_mesh is available on legacy MediaPipe releases (e.g. mediapipe==0.10.9).
-    # Newer MediaPipe builds use mediapipe.tasks.python.vision.FaceLandmarker instead.
     if not hasattr(mp, "solutions") or not hasattr(mp.solutions, "face_mesh"):
-        print(
-            "[ERROR] mp.solutions.face_mesh is not available in this MediaPipe version. "
-            "Install mediapipe==0.10.9 or migrate to mediapipe.tasks.vision.FaceLandmarker."
-        )
-        return
+        raise SystemExit("mp.solutions.face_mesh not found. Install mediapipe==0.10.9 "
+                         "or migrate to mediapipe.tasks.vision.FaceLandmarker.")
 
     cap = cv2.VideoCapture(CAMERA_INDEX)
     if not cap.isOpened():
-        print(f"[ERROR] Could not open webcam at index {CAMERA_INDEX}.")
-        return
+        raise SystemExit(f"Could not open webcam at index {CAMERA_INDEX}.")
 
+    alerts = AlertSender(ALERT_COOLDOWN_SECONDS, ALERT_RETRY_SECONDS)
+    ear_history = deque(maxlen=max(1, EAR_SMOOTHING_WINDOW))
+    threshold = EAR_THRESHOLD
+    calibrating = CALIBRATE
+    calib_start, calib_samples = None, []
     eyes_closed_start = None
     last_face_seen_at = None
-    last_alert_time = 0.0
-    ear_history = deque(maxlen=max(1, EAR_SMOOTHING_WINDOW))
 
-    print("Starting drowsiness monitor. Press 'q' to quit.")
+    log.info("Monitor started. Press 'q' to quit.")
 
     with mp.solutions.face_mesh.FaceMesh(
-        max_num_faces=1,
-        refine_landmarks=True,
-        min_detection_confidence=0.5,
-        min_tracking_confidence=0.5,
+        max_num_faces=1, refine_landmarks=True,
+        min_detection_confidence=0.5, min_tracking_confidence=0.5,
     ) as face_mesh:
         while True:
             ok, frame = cap.read()
             if not ok:
-                print("[ERROR] Failed to read frame from webcam.")
+                log.error("Failed to read frame from webcam.")
                 break
 
             frame = cv2.flip(frame, 1)
             h, w = frame.shape[:2]
-            now = time.time()
-
-            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            results = face_mesh.process(rgb)
+            now = time.monotonic()
+            results = face_mesh.process(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
 
             if results.multi_face_landmarks:
                 last_face_seen_at = now
-                landmarks = results.multi_face_landmarks[0].landmark
-
-                left_ear = eye_aspect_ratio(landmarks, LEFT_EYE, w, h)
-                right_ear = eye_aspect_ratio(landmarks, RIGHT_EYE, w, h)
-                raw_ear = (left_ear + right_ear) / 2.0
+                lm = results.multi_face_landmarks[0].landmark
+                left, right = eye_points(lm, LEFT_EYE, w, h), eye_points(lm, RIGHT_EYE, w, h)
+                raw_ear = (eye_aspect_ratio(left) + eye_aspect_ratio(right)) / 2.0
                 ear_history.append(raw_ear)
-                smoothed_ear = float(np.mean(ear_history))
+                ear = float(np.mean(ear_history))
+                color = GREEN
 
-                eyes_closed = smoothed_ear < EAR_THRESHOLD
-                contour_color = (0, 255, 0)
-
-                if eyes_closed:
-                    if eyes_closed_start is None:
-                        eyes_closed_start = now
-                    closed_duration = now - eyes_closed_start
-
-                    if closed_duration >= EYES_CLOSED_SECONDS:
-                        status_text = f"SLEEPING ({closed_duration:.1f}s)"
-                        status_color = (0, 0, 255)
-                        contour_color = (0, 0, 255)
-
-                        if now - last_alert_time >= ALERT_COOLDOWN_SECONDS:
-                            send_alert_email_async(EMPLOYEE_NAME, closed_duration)
-                            last_alert_time = now
+                if calibrating:
+                    calib_start = calib_start or now
+                    calib_samples.append(raw_ear)
+                    status_text, status_color = "Calibrating: keep eyes open", ORANGE
+                    if now - calib_start >= CALIBRATION_SECONDS:
+                        normal = float(np.median(calib_samples))
+                        threshold = min(max(normal * CALIBRATION_RATIO, THRESHOLD_MIN),
+                                        THRESHOLD_MAX)
+                        calibrating = False
+                        log.info("Calibrated: open-eye EAR %.3f, threshold %.3f", normal, threshold)
+                elif ear < threshold:
+                    eyes_closed_start = eyes_closed_start or now
+                    closed = now - eyes_closed_start
+                    if closed >= EYES_CLOSED_SECONDS:
+                        status_text, status_color = f"SLEEPING ({closed:.1f}s)", RED
+                        alerts.maybe_send(EMPLOYEE_NAME, closed)
                     else:
-                        status_text = f"Eyes closed ({closed_duration:.1f}s)"
-                        status_color = (0, 165, 255)
-                        contour_color = (0, 165, 255)
+                        status_text, status_color = f"Eyes closed ({closed:.1f}s)", ORANGE
+                    color = status_color
                 else:
                     eyes_closed_start = None
-                    status_text = "Awake"
-                    status_color = (0, 255, 0)
+                    status_text, status_color = "Awake", GREEN
 
-                draw_eye_contour(frame, landmarks, LEFT_EYE, w, h, contour_color)
-                draw_eye_contour(frame, landmarks, RIGHT_EYE, w, h, contour_color)
-
-                cv2.putText(
-                    frame,
-                    f"EAR: {smoothed_ear:.2f} (Thresh: {EAR_THRESHOLD:.2f})",
-                    (10, 62),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    0.65,
-                    (255, 255, 255),
-                    2,
-                )
+                draw_eye(frame, left, color)
+                draw_eye(frame, right, color)
+                put_text(frame, f"EAR: {ear:.2f} (Thresh: {threshold:.2f})", 62, (255, 255, 255))
             else:
                 ear_history.clear()
-                if (
-                    eyes_closed_start is not None
-                    and last_face_seen_at is not None
-                    and (now - last_face_seen_at) <= MAX_MISSING_FACE_SECONDS
-                ):
-                    closed_duration = now - eyes_closed_start
-                    status_text = f"Tracking flicker ({closed_duration:.1f}s)"
-                    status_color = (0, 165, 255)
+                within_grace = (eyes_closed_start is not None and last_face_seen_at is not None
+                                and now - last_face_seen_at <= MAX_MISSING_FACE_SECONDS)
+                if within_grace:
+                    status_text = f"Tracking flicker ({now - eyes_closed_start:.1f}s)"
+                    status_color = ORANGE
                 else:
                     eyes_closed_start = None
-                    status_text = "No face detected"
-                    status_color = (128, 128, 128)
+                    status_text, status_color = "No face detected", GREY
 
-            cooldown_remaining = max(0, int(ALERT_COOLDOWN_SECONDS - (now - last_alert_time)))
-            if last_alert_time > 0 and cooldown_remaining > 0:
-                cv2.putText(
-                    frame,
-                    f"Alert cooldown: {cooldown_remaining}s",
-                    (10, 92),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    0.6,
-                    (0, 220, 255),
-                    2,
-                )
-
-            cv2.putText(
-                frame,
-                status_text,
-                (10, 30),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.85,
-                status_color,
-                2,
-            )
+            remaining = alerts.cooldown_remaining()
+            if remaining > 0:
+                put_text(frame, f"Alert cooldown: {remaining}s", 92, (0, 220, 255), 0.6)
+            put_text(frame, status_text, 30, status_color, 0.85)
 
             cv2.imshow("Drowsiness Monitor", frame)
             if cv2.waitKey(1) & 0xFF == ord("q"):
