@@ -81,3 +81,4 @@ These constants are at the top of `drowsiness_alert.py`:
   know if you want that version.
 - Camera index `0` is used by default (`cv2.VideoCapture(0)`) — change it if
   you have multiple cameras.
+  
