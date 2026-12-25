@@ -1,6 +1,8 @@
-n=int(input("enter the number"))
-if n%2==0:
-    print("even number")
-else:
-    print("odd number")
-    
+while True:
+    try:
+        n = int(input("Enter a whole number: "))
+        break
+    except ValueError:
+        print("That's not a whole number, try again.")
+
+print("even number" if n % 2 == 0 else "odd number")
